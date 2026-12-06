@@ -1,0 +1,7 @@
+/slam_node:
+  ros__parameters:
+    width_m: 10.0
+    height_m: 10.0
+    resolution: 0.1
+    lidar_offset_x: 0.0
+    lidar_offset_y: 0.0
