@@ -29,7 +29,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'slam_node = code.slam:main'
+            'slam_node = environment_mapping.slam:main'
         ],
     },
 )

@@ -2,9 +2,17 @@ import math
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid
+from nav_msgs.msg import Odometry
+from rclpy.duration import Duration
+
+from tf_transformations import quaternion_from_euler, euler_from_quaternion
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
 def bresenham(x0, y0, x1, y1):
     cells = []
@@ -45,8 +53,6 @@ class SLAM(Node):
         self.width_m = self.get_parameter('width_m').get_parameter_value().double_value
         self.height_m = self.get_parameter('height_m').get_parameter_value().double_value
         self.resolution = self.get_parameter('resolution').get_parameter_value().double_value
-        self.lidar_offset_x = self.get_parameter('lidar_offset_x').get_parameter_value().double_value
-        self.lidar_offset_y = self.get_parameter('lidar_offset_y').get_parameter_value().double_value
 
         self.grid_width = int(round(self.width_m / self.resolution))
         self.grid_height = int(round(self.height_m / self.resolution))
@@ -66,14 +72,22 @@ class SLAM(Node):
         self.robot_y = 0.0
         self.robot_theta = 0.0
 
-        self._scan_sub = self.create_subscription(LaserScan, '/scan', self.scan_callback, 10)
+        self.angular_vel_z = 0.0
+
+        self._odom_sub = self.create_subscription(Odometry, '/pioneer4/odom', self.odom_vel_callback, 10)
+        self._scan_sub = self.create_subscription(LaserScan, '/pioneer4/scan', self.scan_callback, 10)
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.static_broadcaster = StaticTransformBroadcaster(self)
+        self.publish_static_transforms()
 
         map_qos = QoSProfile(
             depth=1,                                        # Keep only last map
             durability=DurabilityPolicy.TRANSIENT_LOCAL,    # Store last map for subscribers joining later
             reliability=ReliabilityPolicy.RELIABLE          # Make sure map was received
         )
-        self._map_pub = self.create_publisher(OccupancyGrid, '/map', map_qos)
+        self._map_pub = self.create_publisher(OccupancyGrid, '/map_slam', map_qos)
 
         dt = 0.5
         self.timer = self.create_timer(dt, self.publish_map)
@@ -90,13 +104,43 @@ class SLAM(Node):
             return True
         return False 
 
+    def publish_static_transforms(self):
+        now = self.get_clock().now().to_msg()
+
+        t_map_odom = TransformStamped()
+        t_map_odom.header.stamp = now
+        t_map_odom.header.frame_id = 'map'
+        t_map_odom.child_frame_id = 'pioneer4/odom'
+        t_map_odom.transform.rotation.w = 1.0
+
+        self.static_broadcaster.sendTransform(t_map_odom)
+
+    def odom_vel_callback(self, msg: Odometry):
+        self.angular_vel_z = msg.twist.twist.angular.z
+
     def scan_callback(self, msg: LaserScan):
         phi = msg.angle_min
         phi_step = msg.angle_increment 
 
-        gx, gy = self._map2grid(self.robot_x + self.lidar_offset_x, self.robot_y + self.lidar_offset_y)
+        try:
+            t = self.tf_buffer.lookup_transform(
+                'map',
+                msg.header.frame_id,
+                msg.header.stamp,                     # Dokładny czas wykonania skanu!
+                timeout=Duration(seconds=0.5),        # Czeka maks. 50 ms na interpolację z odom
+            )
+        except TransformException as ex:
+            self.get_logger().warn(f'Oczekiwanie na transformację TF2: {ex}', throttle_duration_sec=2.0)
+            return
 
-        for r in msg.ranges:
+        lidar_x = t.transform.translation.x
+        lidar_y = t.transform.translation.y
+        q = t.transform.rotation
+        _, _, lidar_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+
+        gx, gy = self._map2grid(lidar_x, lidar_y)
+
+        for i, r in enumerate(msg.ranges):
             # Check if range is valid
             if math.isnan(r) or r < msg.range_min:
                 phi += phi_step
@@ -107,10 +151,13 @@ class SLAM(Node):
             
             clipped_r = np.clip(r, msg.range_min, msg.range_max)
 
-            global_phi = self.robot_theta + phi
+            dt_beam = i * msg.time_increment
+            deskew_angle = self.angular_vel_z * dt_beam
+
+            global_phi = lidar_yaw + phi + deskew_angle
             rx, ry = pol2cart(clipped_r, global_phi)
-            end_x = self.robot_x + self.lidar_offset_x + rx
-            end_y = self.robot_y + self.lidar_offset_y + ry
+            end_x = lidar_x + rx
+            end_y = lidar_y + ry
             gx_end, gy_end = self._map2grid(end_x, end_y)
             
             ray_cells = bresenham(gx, gy, gx_end, gy_end)
@@ -155,3 +202,19 @@ class SLAM(Node):
         # Convert grid to OccupancyGrid data format (flat vector)
         msg.data = occ_data.flatten().tolist()
         self._map_pub.publish(msg)
+
+def main(args=None):
+    rclpy.init(args=args)
+    slam_node = SLAM()
+    executor = MultiThreadedExecutor()
+    executor.add_node(slam_node)
+
+    try:
+        executor.spin()
+    finally:
+        slam_node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
