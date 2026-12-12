@@ -15,27 +15,6 @@ from tf2_ros import Buffer, TransformListener, TransformException, Extrapolation
 from tf2_ros import TransformBroadcaster
 from scipy.spatial import cKDTree
 
-def bresenham(x0, y0, x1, y1):
-    cells = []
-    dx = abs(x1 - x0)
-    dy = abs(y1 - y0)
-    sx = 1 if x0 < x1 else -1
-    sy = 1 if y0 < y1 else -1
-    err = dx - dy
-
-    while True:
-        cells.append((x0, y0))
-        if x0 == x1 and y0 == y1:
-            break
-        e2 = 2 * err
-        if e2 > -dy:
-            err -= dy
-            x0 += sx
-        if e2 < dx:
-            err += dx
-            y0 += sy
-    return cells
-
 def icp(src, tree, dst, iters=15, max_dist=0.3, min_pairs=40):
     """Point-to-point ICP. src (N,2) -> dst (tree zbudowane na dst). Zwraca (R, t, rmse, pairs) lub None."""
     R_tot = np.eye(2)
@@ -62,11 +41,6 @@ def icp(src, tree, dst, iters=15, max_dist=0.3, min_pairs=40):
         if np.linalg.norm(t) < 1e-3 and abs(math.atan2(R[1, 0], R[0, 0])) < 1e-3:
             break
     return R_tot, t_tot, rmse, pairs
-
-def pol2cart(r, phi):
-    x = r * math.cos(phi)
-    y = r * math.sin(phi)
-    return (x, y)
 
 class SLAM(Node):
     def __init__(self,robot_nr):
