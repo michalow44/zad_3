@@ -1,18 +1,19 @@
 import math
+from collections import deque
 import numpy as np
 import rclpy
+import sys
 from rclpy.node import Node
-from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid
 from nav_msgs.msg import Odometry
-from rclpy.duration import Duration
 
-from tf_transformations import quaternion_from_euler, euler_from_quaternion
+from tf_transformations import euler_from_quaternion
 from geometry_msgs.msg import TransformStamped
-from tf2_ros import Buffer, TransformListener, TransformException
-from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
+from tf2_ros import Buffer, TransformListener, TransformException, ExtrapolationException
+from tf2_ros import TransformBroadcaster
+from scipy.spatial import cKDTree
 
 def bresenham(x0, y0, x1, y1):
     cells = []
@@ -35,30 +36,54 @@ def bresenham(x0, y0, x1, y1):
             y0 += sy
     return cells
 
+def icp(src, tree, dst, iters=15, max_dist=0.3, min_pairs=40):
+    """Point-to-point ICP. src (N,2) -> dst (tree zbudowane na dst). Zwraca (R, t, rmse, pairs) lub None."""
+    R_tot = np.eye(2)
+    t_tot = np.zeros(2)
+    cur = src
+    rmse, pairs = 0.0, 0
+    for _ in range(iters):
+        d, i = tree.query(cur)
+        m = d < max_dist
+        pairs = int(m.sum())
+        if pairs < min_pairs:
+            return None
+        p, q = cur[m], dst[i[m]]
+        cp, cq = p.mean(axis=0), q.mean(axis=0)
+        U, _, Vt = np.linalg.svd((p - cp).T @ (q - cq))
+        R = Vt.T @ U.T
+        if np.linalg.det(R) < 0:
+            Vt[-1] *= -1
+            R = Vt.T @ U.T
+        t = cq - R @ cp
+        cur = cur @ R.T + t
+        R_tot, t_tot = R @ R_tot, R @ t_tot + t
+        rmse = float(np.sqrt(np.mean(d[m] ** 2)))
+        if np.linalg.norm(t) < 1e-3 and abs(math.atan2(R[1, 0], R[0, 0])) < 1e-3:
+            break
+    return R_tot, t_tot, rmse, pairs
+
 def pol2cart(r, phi):
     x = r * math.cos(phi)
     y = r * math.sin(phi)
     return (x, y)
 
 class SLAM(Node):
-    def __init__(self):
+    def __init__(self,robot_nr):
         super().__init__('slam_node')
 
-        self.declare_parameter('width_m', 10.0)       # Map width [m]
-        self.declare_parameter('height_m', 10.0)      # Map height [m]
-        self.declare_parameter('resolution', 0.05)    # Grid size [m]
-        self.declare_parameter('lidar_offset_x', 0.0)    
-        self.declare_parameter('lidar_offset_y', 0.0)    
+        self.nr = robot_nr
 
-        self.width_m = self.get_parameter('width_m').get_parameter_value().double_value
-        self.height_m = self.get_parameter('height_m').get_parameter_value().double_value
-        self.resolution = self.get_parameter('resolution').get_parameter_value().double_value
+        self.width_m = 20.0
+        self.height_m = 20.0
+        self.resolution = 0.05
 
         self.grid_width = int(round(self.width_m / self.resolution))
         self.grid_height = int(round(self.height_m / self.resolution))
 
-        self.origin_x = -self.width_m / 2.0
-        self.origin_y = -self.height_m / 2.0
+        # Robot starts around (3, -1) in odom, walls reach x~9, y~-8..7
+        self.origin_x = -8.0
+        self.origin_y = -12.0
 
         self.log_odds_grid = np.zeros((self.grid_height, self.grid_width), dtype=np.float32)
         self.visited_mask = np.zeros((self.grid_height, self.grid_width), dtype=bool)
@@ -74,13 +99,21 @@ class SLAM(Node):
 
         self.angular_vel_z = 0.0
 
-        self._odom_sub = self.create_subscription(Odometry, '/pioneer4/odom', self.odom_vel_callback, 10)
-        self._scan_sub = self.create_subscription(LaserScan, '/pioneer4/scan', self.scan_callback, 10)
+        self._odom_sub = self.create_subscription(Odometry, f'/pioneer{self.nr}/odom', self.odom_vel_callback, 10)
+        self._scan_sub = self.create_subscription(LaserScan, f'/pioneer{self.nr}/scan', self.scan_callback, 10)
 
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.static_broadcaster = StaticTransformBroadcaster(self)
-        self.publish_static_transforms()
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)  # own thread: TF is received while scan_callback waits
+        # Korekta map->odom (x, y, theta) wyliczana przez ICP scan-to-map
+        self.corr = np.zeros(3)
+        self.tf_broadcaster = TransformBroadcaster(self)
+        self.create_timer(0.05, self.publish_map_odom)
+        self.icp_enabled = True
+        self.icp_min_occ = 200          # min. liczba zajętych komórek, by zacząć dopasowywanie
+        self.icp_max_corr = (0.25, 0.25)  # maks. korekta na skan: [m], [rad]
+        self.map_tree = None
+        self.map_pts = None
+        self.scans_since_tree = 0
 
         map_qos = QoSProfile(
             depth=1,                                        # Keep only last map
@@ -91,6 +124,12 @@ class SLAM(Node):
 
         dt = 0.5
         self.timer = self.create_timer(dt, self.publish_map)
+
+        # Skany czekają w kolejce na transformację z TF (stempel skanu zwykle wyprzedza
+        # ostatni TF z odometrii o kilka ms, więc lookup od razu w callbacku się nie uda).
+        self.scan_queue = deque(maxlen=200)
+        self.max_scan_wait = 3.0   # [s] po tylu sekundach bez TF skan jest odrzucany
+        self.queue_timer = self.create_timer(0.02, self.process_queue)
 
         self.get_logger().info('SLAM node started')
 
@@ -104,78 +143,130 @@ class SLAM(Node):
             return True
         return False 
 
-    def publish_static_transforms(self):
-        now = self.get_clock().now().to_msg()
+    def publish_map_odom(self):
+        cx, cy, cth = self.corr
+        t = TransformStamped()
+        t.header.stamp = self.get_clock().now().to_msg()
+        t.header.frame_id = 'map'
+        t.child_frame_id = f'pioneer{self.nr}/odom'
+        t.transform.translation.x = float(cx)
+        t.transform.translation.y = float(cy)
+        t.transform.rotation.z = math.sin(cth / 2.0)
+        t.transform.rotation.w = math.cos(cth / 2.0)
+        self.tf_broadcaster.sendTransform(t)
 
-        t_map_odom = TransformStamped()
-        t_map_odom.header.stamp = now
-        t_map_odom.header.frame_id = 'map'
-        t_map_odom.child_frame_id = 'pioneer4/odom'
-        t_map_odom.transform.rotation.w = 1.0
-
-        self.static_broadcaster.sendTransform(t_map_odom)
+    def _update_map_tree(self):
+        ys, xs = np.nonzero(self.log_odds_grid > 1.0)
+        if len(xs) < self.icp_min_occ:
+            self.map_tree = None
+            return
+        self.map_pts = np.c_[self.origin_x + (xs + 0.5) * self.resolution,
+                             self.origin_y + (ys + 0.5) * self.resolution]
+        self.map_tree = cKDTree(self.map_pts)
 
     def odom_vel_callback(self, msg: Odometry):
         self.angular_vel_z = msg.twist.twist.angular.z
 
     def scan_callback(self, msg: LaserScan):
-        phi = msg.angle_min
-        phi_step = msg.angle_increment 
+        self.scan_queue.append((msg, self.angular_vel_z))
 
-        try:
-            t = self.tf_buffer.lookup_transform(
-                'map',
-                msg.header.frame_id,
-                msg.header.stamp,                     # Dokładny czas wykonania skanu!
-                timeout=Duration(seconds=0.5),        # Czeka maks. 50 ms na interpolację z odom
-            )
-        except TransformException as ex:
-            self.get_logger().warn(f'Oczekiwanie na transformację TF2: {ex}', throttle_duration_sec=2.0)
-            return
+    def process_queue(self):
+        while self.scan_queue:
+            msg, wz = self.scan_queue[0]
+            try:
+                t = self.tf_buffer.lookup_transform(f'pioneer{self.nr}/odom', msg.header.frame_id, msg.header.stamp)
+            except ExtrapolationException as ex:
+                age = (self.get_clock().now() - rclpy.time.Time.from_msg(msg.header.stamp)).nanoseconds * 1e-9
+                if 'future' in str(ex) and age < self.max_scan_wait:
+                    return          # TF jeszcze nie dotarł - spróbuj później
+                self.get_logger().warn(f'Skan odrzucony (brak TF): {ex}', throttle_duration_sec=2.0)
+                self.scan_queue.popleft()
+                continue
+            except TransformException as ex:
+                self.get_logger().warn(f'Oczekiwanie na transformację TF2: {ex}', throttle_duration_sec=2.0)
+                self.scan_queue.popleft()
+                continue
+            self.scan_queue.popleft()
+            self.integrate_scan(msg, t, wz)
 
-        lidar_x = t.transform.translation.x
-        lidar_y = t.transform.translation.y
+    def integrate_scan(self, msg: LaserScan, t, angular_vel_z):
+        # Poza lidara w odom -> poza w map (korekta z ICP)
+        ox = t.transform.translation.x
+        oy = t.transform.translation.y
         q = t.transform.rotation
-        _, _, lidar_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        _, _, odom_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        cx0, cy0, cth0 = self.corr
+        c, s_ = math.cos(cth0), math.sin(cth0)
+        lidar_x = c * ox - s_ * oy + cx0
+        lidar_y = s_ * ox + c * oy + cy0
+        lidar_yaw = odom_yaw + cth0
+
+        ranges = np.asarray(msg.ranges, dtype=np.float64)
+        n = len(ranges)
+        phis = msg.angle_min + np.arange(n) * msg.angle_increment
+        valid = ~np.isnan(ranges) & (ranges >= msg.range_min)
+        idx = np.nonzero(valid)[0]
+        if idx.size == 0:
+            return
+        r = ranges[idx]
+        hit = r <= msg.range_max
+        r = np.minimum(r, msg.range_max)
+
+        # Deskew: kąt obrotu robota w trakcie skanu
+        global_phi = lidar_yaw + phis[idx] + angular_vel_z * idx * msg.time_increment
+        end_x = lidar_x + r * np.cos(global_phi)
+        end_y = lidar_y + r * np.sin(global_phi)
+        # Scan-to-map ICP: korekta pozy względem dotychczasowej mapy
+        if self.icp_enabled:
+            self.scans_since_tree += 1
+            if self.map_tree is None or self.scans_since_tree >= 5:
+                self._update_map_tree()
+                self.scans_since_tree = 0
+            if self.map_tree is not None and hit.sum() > 50:
+                src = np.c_[end_x[hit], end_y[hit]][::2]
+                res = icp(src, self.map_tree, self.map_pts)
+                if res is not None:
+                    R, tr, rmse, pairs = res
+                    dth = math.atan2(R[1, 0], R[0, 0])
+                    if np.linalg.norm(tr) < self.icp_max_corr[0] and abs(dth) < self.icp_max_corr[1]:
+                        # nowa korekta = dT o corr; przekształć też aktualną pozę i punkty
+                        p = R @ np.array([lidar_x, lidar_y]) + tr
+                        lidar_x, lidar_y = float(p[0]), float(p[1])
+                        e = np.c_[end_x, end_y] @ R.T + tr
+                        end_x, end_y = e[:, 0], e[:, 1]
+                        c0 = R @ self.corr[:2] + tr
+                        self.corr = np.array([c0[0], c0[1], self.corr[2] + dth])
 
         gx, gy = self._map2grid(lidar_x, lidar_y)
+        gx_end = np.floor((end_x - self.origin_x) / self.resolution).astype(int)
+        gy_end = np.floor((end_y - self.origin_y) / self.resolution).astype(int)
 
-        for i, r in enumerate(msg.ranges):
-            # Check if range is valid
-            if math.isnan(r) or r < msg.range_min:
-                phi += phi_step
-                continue
+        # Wektorowy "Bresenham": próbkowanie każdego promienia co 1 komórkę (oś dominująca)
+        steps = np.maximum(np.abs(gx_end - gx), np.abs(gy_end - gy))   # liczba komórek wolnych (bez ostatniej)
+        total = int(steps.sum())
+        if total > 0:
+            ray = np.repeat(np.arange(idx.size), steps)
+            k = np.arange(total) - np.repeat(np.cumsum(steps) - steps, steps)
+            t = k / steps[ray]
+            cx = np.round(gx + (gx_end[ray] - gx) * t).astype(int)
+            cy = np.round(gy + (gy_end[ray] - gy) * t).astype(int)
+            m = (cx >= 0) & (cx < self.grid_width) & (cy >= 0) & (cy < self.grid_height)
+            cx, cy = cx[m], cy[m]
+            free = np.zeros_like(self.log_odds_grid)
+            np.add.at(free, (cy, cx), self.l_free)
+            self.log_odds_grid -= free
+            self.visited_mask[cy, cx] = True
 
-            # Check if ray hit the obstacle
-            hit_obstacle = True if r <= msg.range_max else False
-            
-            clipped_r = np.clip(r, msg.range_min, msg.range_max)
+        # Last cell (przeszkoda)
+        ex, ey = gx_end[hit], gy_end[hit]
+        m = (ex >= 0) & (ex < self.grid_width) & (ey >= 0) & (ey < self.grid_height)
+        ex, ey = ex[m], ey[m]
+        occ = np.zeros_like(self.log_odds_grid)
+        np.add.at(occ, (ey, ex), self.l_occ)
+        self.log_odds_grid += occ
+        self.visited_mask[ey, ex] = True
 
-            dt_beam = i * msg.time_increment
-            deskew_angle = self.angular_vel_z * dt_beam
-
-            global_phi = lidar_yaw + phi + deskew_angle
-            rx, ry = pol2cart(clipped_r, global_phi)
-            end_x = lidar_x + rx
-            end_y = lidar_y + ry
-            gx_end, gy_end = self._map2grid(end_x, end_y)
-            
-            ray_cells = bresenham(gx, gy, gx_end, gy_end)
-
-            # Empty cells
-            for cx, cy in ray_cells[:-1]:
-                if self._is_in_map(cx, cy):
-                    l = self.log_odds_grid[cy, cx] - self.l_free
-                    self.log_odds_grid[cy, cx] = np.clip(l, self.l_min, self.l_max)
-                    self.visited_mask[cy, cx] = True
-
-            # Last cell
-            if hit_obstacle and self._is_in_map(gx_end, gy_end):
-                l = self.log_odds_grid[gy_end, gx_end] + self.l_occ
-                self.log_odds_grid[gy_end, gx_end] = np.clip(l, self.l_min, self.l_max)
-                self.visited_mask[gy_end, gx_end] = True
-
-            phi = phi + phi_step
+        np.clip(self.log_odds_grid, self.l_min, self.l_max, out=self.log_odds_grid)
 
     def publish_map(self):
         # Convert log_odds to probability
@@ -204,15 +295,19 @@ class SLAM(Node):
         self._map_pub.publish(msg)
 
 def main(args=None):
+    if len(sys.argv) < 2:
+        sys.stderr.write(f'Użycie: python3 {sys.argv[0]} <numer_robota>\n')
+        sys.exit(1)
+    
     rclpy.init(args=args)
-    slam_node = SLAM()
-    executor = MultiThreadedExecutor()
-    executor.add_node(slam_node)
+    node = SLAM(sys.argv[1])
 
     try:
-        executor.spin()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+            pass
     finally:
-        slam_node.destroy_node()
+        node.destroy_node()
         rclpy.shutdown()
 
 

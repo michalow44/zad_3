@@ -14,6 +14,8 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'worlds'), glob('worlds/*')),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
+        (os.path.join('share', package_name, 'config'), glob('config/*')),
+        (os.path.join('share', package_name, 'rosbag'), glob('rosbag/*.mcap')),
     ],
     package_data={'': ['py.typed']},
     install_requires=['setuptools'],
@@ -29,7 +31,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'slam_node = environment_mapping.slam:main'
+            'slam_node = environment_mapping.slam:main',
+            'slam = environment_mapping.slam:main',  # alias używany przez rosbag_launch.py
         ],
     },
 )
